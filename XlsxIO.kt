@@ -5,6 +5,9 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.ByteArrayInputStream
 import java.io.InputStream
 import java.io.OutputStream
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.zip.ZipEntry
 import java.util.zip.ZipInputStream
 import java.util.zip.ZipOutputStream
@@ -18,16 +21,19 @@ object XlsxIO {
             var e = z.nextEntry
             while (e != null) {
                 val n = e.name
-                if (n == "xl/sharedStrings.xml" || (n.startsWith("xl/worksheets/") && n.endsWith(".xml"))) {
+                if (n == "xl/sharedStrings.xml" || n == "xl/styles.xml" ||
+                    (n.startsWith("xl/worksheets/") && n.endsWith(".xml"))
+                ) {
                     parts[n] = z.readBytes()
                 }
                 e = z.nextEntry
             }
         }
         val shared = parts["xl/sharedStrings.xml"]?.let { parseShared(it) } ?: emptyList()
+        val dateStyles = parts["xl/styles.xml"]?.let { parseDateStyles(it) } ?: emptySet()
         val sheet = parts.keys.filter { it.startsWith("xl/worksheets/") }.minOrNull()
             ?: throw IllegalArgumentException("Nessun foglio trovato: serve un file .xlsx")
-        val rows = parseSheet(parts[sheet]!!, shared)
+        val rows = parseSheet(parts[sheet]!!, shared, dateStyles)
         while (rows.isNotEmpty() && rows.last().all { it.isEmpty() }) rows.removeAt(rows.size - 1)
         val w = rows.maxOfOrNull { it.size } ?: 0
         return rows.map { r -> List(w) { c -> r.getOrElse(c) { "" } } }
@@ -65,12 +71,71 @@ object XlsxIO {
         return out
     }
 
-    private fun parseSheet(b: ByteArray, shared: List<String>): MutableList<MutableList<String>> {
+    /** Restituisce gli indici di stile (attributo s delle celle) che rappresentano date/ore. */
+    private fun parseDateStyles(b: ByteArray): Set<Int> {
+        val p = parser(b)
+        val custom = HashMap<Int, String>()
+        val xfs = ArrayList<Int>()
+        var inCellXfs = false
+        var ev = p.eventType
+        while (ev != XmlPullParser.END_DOCUMENT) {
+            when (ev) {
+                XmlPullParser.START_TAG -> when (p.name) {
+                    "numFmt" -> {
+                        val id = p.getAttributeValue(null, "numFmtId")?.toIntOrNull()
+                        val code = p.getAttributeValue(null, "formatCode")
+                        if (id != null && code != null) custom[id] = code
+                    }
+                    "cellXfs" -> inCellXfs = true
+                    "xf" -> if (inCellXfs) xfs.add(p.getAttributeValue(null, "numFmtId")?.toIntOrNull() ?: 0)
+                }
+                XmlPullParser.END_TAG -> if (p.name == "cellXfs") inCellXfs = false
+            }
+            ev = p.next()
+        }
+        val out = HashSet<Int>()
+        xfs.forEachIndexed { i, id -> if (isDateFormat(id, custom[id])) out.add(i) }
+        return out
+    }
+
+    private val DATE_LETTERS = Regex("[dmyhsDMYHS]")
+
+    private fun isDateFormat(id: Int, code: String?): Boolean {
+        if (code == null) {
+            return id in 14..22 || id in 27..36 || id in 45..47 || id in 50..58
+        }
+        val c = code
+            .replace(Regex("\"[^\"]*\""), "")
+            .replace(Regex("\\[[^\\]]*\\]"), "")
+            .replace(Regex("\\\\."), "")
+        return DATE_LETTERS.containsMatchIn(c)
+    }
+
+    private fun serialToDate(v: Double): String {
+        val totalSec = Math.round(v * 86400.0)
+        val days = Math.floorDiv(totalSec, 86400L)
+        val ms = (totalSec - 25569L * 86400L) * 1000L
+        val pattern = when {
+            days == 0L -> "HH:mm"
+            totalSec % 86400L == 0L -> "dd/MM/yyyy"
+            else -> "dd/MM/yyyy HH:mm"
+        }
+        val f = SimpleDateFormat(pattern, Locale.ITALY)
+        f.timeZone = TimeZone.getTimeZone("UTC")
+        return f.format(java.util.Date(ms))
+    }
+
+    private fun parseSheet(
+        b: ByteArray,
+        shared: List<String>,
+        dateStyles: Set<Int>
+    ): MutableList<MutableList<String>> {
         val p = parser(b)
         val rows = ArrayList<MutableList<String>>()
         var row: MutableList<String>? = null
         var col = 0
         var type = ""
+        var style = -1
         val text = StringBuilder()
         var inText = false
         var ev = p.eventType
@@ -87,6 +152,7 @@ object XlsxIO {
                         val ref = p.getAttributeValue(null, "r")
                         col = if (ref.isNullOrEmpty()) (row?.size ?: 0) else colIndex(ref)
                         type = p.getAttributeValue(null, "t") ?: ""
+                        style = p.getAttributeValue(null, "s")?.toIntOrNull() ?: -1
                         text.setLength(0)
                     }
                     "v", "t" -> inText = true
@@ -98,6 +164,10 @@ object XlsxIO {
                         val s = when (type) {
                             "s" -> shared.getOrElse(text.toString().trim().toIntOrNull() ?: -1) { "" }
                             "b" -> if (text.toString().trim() == "1") "TRUE" else "FALSE"
+                            "", "n" -> {
+                                val raw = text.toString().trim()
+                                if (style in dateStyles) (raw.toDoubleOrNull()?.let { serialToDate(it) } ?: raw) else raw
+                            }
                             else -> text.toString()
                         }
                         row?.let { rw ->
