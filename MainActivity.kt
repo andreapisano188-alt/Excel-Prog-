@@ -64,6 +64,7 @@ class MainActivity : ComponentActivity() {
     @Composable
     fun App() {
         val rows = remember { mutableStateListOf<SnapshotStateList<String>>() }
+        val colFmts = remember { mutableStateListOf<String?>() }
         fun snapshot() = rows.map { it.toList() }
         fun cols() = rows.maxOfOrNull { it.size } ?: 0
 
@@ -108,10 +109,12 @@ class MainActivity : ComponentActivity() {
         val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
             if (uri != null) {
                 try {
-                    val data = contentResolver.openInputStream(uri)!!.use { XlsxIO.read(it) }
+                    val sheet = contentResolver.openInputStream(uri)!!.use { XlsxIO.read(it) }
                     rows.clear()
-                    data.forEach { rows.add(it.toMutableStateList()) }
-                    toast("Importate ${data.size} righe")
+                    sheet.rows.forEach { rows.add(it.toMutableStateList()) }
+                    colFmts.clear()
+                    colFmts.addAll(sheet.colFormats)
+                    toast("Importate ${sheet.rows.size} righe")
                 } catch (e: Exception) {
                     toast("Errore import: ${e.message}")
                 }
@@ -120,7 +123,7 @@ class MainActivity : ComponentActivity() {
         val xlsxExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument(XLSX)) { uri: Uri? ->
             if (uri != null) {
                 try {
-                    contentResolver.openOutputStream(uri)!!.use { XlsxIO.write(snapshot(), it) }
+                    contentResolver.openOutputStream(uri)!!.use { XlsxIO.write(snapshot(), colFmts.toList(), it) }
                     toast("Excel salvato")
                 } catch (e: Exception) {
                     toast("Errore export Excel: ${e.message}")
@@ -150,6 +153,7 @@ class MainActivity : ComponentActivity() {
                 }) { Text("+ Riga") }
                 Button(onClick = {
                     if (rows.isEmpty()) rows.add(mutableStateListOf("")) else rows.forEach { it.add("") }
+                    while (colFmts.size < cols()) colFmts.add(null)
                 }) { Text("+ Colonna") }
                 Button(enabled = rows.isNotEmpty(), onClick = {
                     searchOpen = !searchOpen
